@@ -1,0 +1,6 @@
+#!/bin/sh
+# Thin launcher: runs the in-repo package with no install step.
+SELF="$(readlink -f "$0")"
+ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
+PY="${CCTRAIL_PYTHON:-$(command -v python3 || echo /usr/bin/python3)}"
+PYTHONPATH="$ROOT/src" exec "$PY" -m cctrail "$@"
