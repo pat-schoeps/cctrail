@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS files(
   size INTEGER,
   last_ts TEXT,
   last_cwd TEXT,
-  ingested_at TEXT
+  ingested_at TEXT,
+  in_recall INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS sessions(
   session_id TEXT PRIMARY KEY,
@@ -81,8 +82,45 @@ def connect(path: Path | None = None, readonly: bool = False) -> sqlite3.Connect
         conn = sqlite3.connect(str(p), timeout=15)
         conn.executescript(SCHEMA)
         os.chmod(p, 0o600)
+        conn.row_factory = sqlite3.Row
+        migrate(conn)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+SCHEMA_VERSION = 1
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """Upgrade an existing index in place (event ids stay stable)."""
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version < 1:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(files)")}
+        if "in_recall" not in cols:
+            conn.execute("ALTER TABLE files ADD COLUMN in_recall INTEGER NOT NULL DEFAULT 0")
+        backfill_recall(conn)
+    conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+    conn.commit()
+
+
+def backfill_recall(conn: sqlite3.Connection) -> int:
+    """Apply the /recall suppression rule to events ingested before it existed."""
+    from .parse import recall_echo
+
+    hidden = 0
+    for (source,) in conn.execute("SELECT path FROM files").fetchall():
+        state = False
+        rows = conn.execute("SELECT id, role, tool, text, paths, indexed FROM events "
+                            "WHERE source=? ORDER BY id", (source,)).fetchall()
+        for r in rows:
+            state, suppress = recall_echo(state, r)
+            if suppress and r["indexed"]:
+                conn.execute("INSERT INTO events_fts(events_fts, rowid, text, paths) "
+                             "VALUES ('delete', ?, ?, ?)", (r["id"], r["text"], r["paths"]))
+                conn.execute("UPDATE events SET indexed=0 WHERE id=?", (r["id"],))
+                hidden += 1
+        conn.execute("UPDATE files SET in_recall=? WHERE path=?", (int(state), source))
+    return hidden
 
 
 def load_overrides() -> dict:

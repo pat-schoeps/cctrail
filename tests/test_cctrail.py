@@ -170,6 +170,82 @@ class IngestTests(unittest.TestCase):
         self.assertIn("topic: Onboarding email copy", out)
 
 
+def bash(uuid, cmd, ts="2026-12-02T10:00:00.000Z"):
+    return assistant(uuid, [{"type": "tool_use", "id": uuid, "name": "Bash", "input": {"command": cmd}}], ts=ts)
+
+
+RECALL = [
+    user("r1", "<command-name>/recall</command-name><command-args>find the zebracorn billing work</command-args>"),
+    bash("r2", "cctrail search zebracorn -b"),
+    assistant("r3", [{"type": "text", "text": "Found it: you said zebracorn billing should be monthly (#12)."}]),
+    bash("r4", "cd ~/repo && git log --oneline -3  # verify zebracorn state"),
+    assistant("r5", [{"type": "tool_use", "id": "r5", "name": "Edit",
+                      "input": {"file_path": "/r/a.rb", "old_string": "x", "new_string": "zebracorn fix"}}]),
+    assistant("r6", [{"type": "text", "text": "Applied the zebracorn fix after the recall."}]),
+    user("r7", "unrelated question about invoices"),
+    bash("r8", "/Users/me/.local/bin/cctrail read 12"),
+    bash("r9", "cd ~/workspace/cctrail && python3 -m unittest"),  # dev work on cctrail itself: keep
+]
+
+
+class RecallSuppressionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = Path(self.tmp.name)
+        self.root = t / "projects"
+        (self.root / "p").mkdir(parents=True)
+        write(self.root / "p" / f"{SID}.jsonl", RECALL)
+        os.environ["CCTRAIL_HOME"] = str(t / "home")
+        self.conn = dbm.connect()
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+        os.environ.pop("CCTRAIL_HOME", None)
+
+    def indexed(self):
+        return {r["uuid"].split(":")[0]: r["indexed"] for r in
+                self.conn.execute("SELECT uuid, indexed FROM events WHERE role != 'result'")}
+
+    def check(self, idx):
+        self.assertEqual(idx["r1"], 0)  # the /recall prompt
+        self.assertEqual(idx["r2"], 0)  # cctrail call
+        self.assertEqual(idx["r3"], 0)  # Claude echoing past messages
+        self.assertEqual(idx["r4"], 1)  # verification command: real state, keep
+        self.assertEqual(idx["r5"], 1)  # the write itself, and it ends recall mode
+        self.assertEqual(idx["r6"], 1)  # real work after recall
+        self.assertEqual(idx["r7"], 1)  # next user prompt
+        self.assertEqual(idx["r8"], 0)  # cctrail by absolute path, outside a recall turn
+        self.assertEqual(idx["r9"], 1)  # mentions the cctrail folder but isn't a cctrail command
+        hits = self.conn.execute("SELECT count(*) FROM events_fts WHERE events_fts MATCH 'monthly'").fetchone()[0]
+        self.assertEqual(hits, 0)
+
+    def test_live_ingest(self):
+        ingest(self.conn, self.root, {})
+        self.check(self.indexed())
+
+    def test_state_carries_across_incremental_runs(self):
+        path = self.root / "p" / f"{SID}.jsonl"
+        write(path, RECALL[:2])
+        ingest(self.conn, self.root, {})
+        write(path, RECALL[2:], mode="a")
+        ingest(self.conn, self.root, {})
+        self.check(self.indexed())
+
+    def test_migration_of_existing_index(self):
+        ingest(self.conn, self.root, {})
+        # simulate an index built before suppression existed
+        for r in self.conn.execute("SELECT id, text, paths FROM events WHERE indexed=0 AND role!='result'").fetchall():
+            self.conn.execute("UPDATE events SET indexed=1 WHERE id=?", (r["id"],))
+            self.conn.execute("INSERT INTO events_fts(rowid, text, paths) VALUES (?,?,?)", (r["id"], r["text"], r["paths"]))
+        self.conn.execute("PRAGMA user_version=0")
+        self.conn.commit()
+        self.conn.close()
+        self.conn = dbm.connect()
+        self.check(self.indexed())
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], dbm.SCHEMA_VERSION)
+
+
 class WorkspaceTests(unittest.TestCase):
     def test_mapping(self):
         ov = {"/Users/x/acme": "acme-co"}

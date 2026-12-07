@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import db as dbm
-from .parse import parse_entry
+from .parse import parse_entry, recall_echo
 
 INSERT = """INSERT OR IGNORE INTO events
 (session_id, source, ts, role, kind, tool, paths, text, cwd, git_branch, workspace, sidechain, indexed, uuid)
@@ -70,11 +70,11 @@ def ingest_file(conn, path: str, overrides: dict, touched: set, stats: dict) -> 
         size = os.stat(path).st_size
     except FileNotFoundError:
         return
-    row = conn.execute("SELECT offset, last_ts, last_cwd FROM files WHERE path=?", (path,)).fetchone()
-    offset, last_ts, last_cwd = (row[0], row[1], row[2]) if row else (0, None, None)
+    row = conn.execute("SELECT offset, last_ts, last_cwd, in_recall FROM files WHERE path=?", (path,)).fetchone()
+    offset, last_ts, last_cwd, in_recall = (row[0], row[1], row[2], bool(row[3])) if row else (0, None, None, False)
     if size < offset:
         _purge(conn, path, touched)
-        offset, last_ts, last_cwd = 0, None, None
+        offset, last_ts, last_cwd, in_recall = 0, None, None, False
         stats["reset"] += 1
     if size == offset:
         return
@@ -114,6 +114,9 @@ def ingest_file(conn, path: str, overrides: dict, touched: set, stats: dict) -> 
                     if seen_meta[key] == ev["text"]:
                         continue
                     seen_meta[key] = ev["text"]
+                in_recall, suppress = recall_echo(in_recall, ev)
+                if suppress:
+                    ev["indexed"] = False
                 cur = conn.execute(INSERT, (
                     sid, path, ev["ts"], ev["role"], ev["kind"], ev["tool"], ev["paths"], ev["text"],
                     ev["cwd"], ev["git_branch"], dbm.workspace_for(ev["cwd"], overrides),
@@ -127,10 +130,11 @@ def ingest_file(conn, path: str, overrides: dict, touched: set, stats: dict) -> 
                                      (cur.lastrowid, ev["text"], ev["paths"]))
 
     conn.execute(
-        "INSERT INTO files(path, offset, size, last_ts, last_cwd, ingested_at) VALUES (?,?,?,?,?,?) "
+        "INSERT INTO files(path, offset, size, last_ts, last_cwd, ingested_at, in_recall) VALUES (?,?,?,?,?,?,?) "
         "ON CONFLICT(path) DO UPDATE SET offset=excluded.offset, size=excluded.size, "
-        "last_ts=excluded.last_ts, last_cwd=excluded.last_cwd, ingested_at=excluded.ingested_at",
-        (path, pos, size, last_ts, last_cwd, datetime.now(timezone.utc).isoformat(timespec="seconds")),
+        "last_ts=excluded.last_ts, last_cwd=excluded.last_cwd, ingested_at=excluded.ingested_at, "
+        "in_recall=excluded.in_recall",
+        (path, pos, size, last_ts, last_cwd, datetime.now(timezone.utc).isoformat(timespec="seconds"), int(in_recall)),
     )
     conn.commit()  # one transaction per file: a crash never leaves a half-advanced offset
     if added:

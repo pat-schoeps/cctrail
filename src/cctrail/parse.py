@@ -34,6 +34,11 @@ NOISE_PREFIXES = (
     "Caveat: The messages below",
 )
 
+RECALL_CALL = re.compile(
+    r"(?:^|[\s;&|(`])(?:\S*/)?cctrail\s+(?:search|read|sessions|timeline|sql|schema|stats|ingest)\b"
+)
+WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+
 CALL_CHARS = 1500
 RESULT_CHARS = 600
 PATH_KEYS = ("file_path", "path", "notebook_path")
@@ -93,6 +98,31 @@ def _result_text(block) -> str:
             b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text"
         )
     return str(c or "")[:RESULT_CHARS]
+
+
+def recall_echo(in_recall: bool, ev) -> tuple:
+    """Track /recall turns. Returns (in_recall, suppress) for this event.
+
+    Retrieval activity is stored but kept out of the full-text index, so later
+    searches land on the original work rather than on earlier searches for it.
+    Suppressed: the /recall prompt, any `cctrail <cmd>` shell call, and Claude's
+    text while recalling (which quotes past messages). Recall mode ends at the
+    next user prompt or the first file write; verification calls such as
+    `git log` or Read stay indexed because they record real state.
+    """
+    role = ev["role"]
+    if role == "user":
+        starting = (ev["text"] or "").startswith("/recall")
+        return starting, starting
+    if role == "tool":
+        if ev["tool"] == "Bash" and RECALL_CALL.search(ev["text"] or ""):
+            return in_recall, True
+        if ev["tool"] in WRITE_TOOLS:
+            return False, False
+        return in_recall, False
+    if role == "assistant":
+        return in_recall, in_recall
+    return in_recall, False
 
 
 def parse_entry(e: dict, sidechain: bool = False) -> list:

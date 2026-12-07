@@ -20,7 +20,7 @@ Run these steps in order and check each result.
 ```sh
 git clone https://github.com/pat-schoeps/cctrail.git ~/workspace/cctrail   # any location works
 cd ~/workspace/cctrail
-python3 -m unittest discover -s tests        # expect: Ran 10 tests ... OK
+python3 -m unittest discover -s tests        # expect: Ran 13 tests ... OK
 ./scripts/install.sh
 ```
 
@@ -107,6 +107,14 @@ In Claude Code: `/recall what did we change in the billing webhook last week`. T
 | `meta` | title and name changes (deduplicated), PR links, compaction markers | titles, names, PRs |
 
 Dropped entirely: thinking blocks (speculation, not decisions), system reminders, harness noise (`local-command-stdout`, interrupts, `isMeta` entries), API and bookkeeping records.
+
+**Recall activity is kept out of search.** Without this, every `/recall` would add copies of past messages to the index, and later searches would find earlier searches instead of the original work. These events are stored but not full-text indexed:
+
+- the `/recall` prompt itself
+- every `cctrail <command>` shell call
+- Claude's text during a recall turn
+
+A recall turn ends at the next user prompt or the first Edit/Write. Verification calls made during recall (`git log`, file reads) stay searchable because they record real state. Hidden events still appear in `read` and `timeline`, and SQL can reach them (`indexed = 0`). The rule lives in `recall_echo()` in `parse.py`. Indexes built before the rule existed are upgraded in place (schema `user_version` 1), and event IDs stay the same.
 
 Separating roles is the main defence against the usual failure of memory systems, where an idea Claude once floated comes back later as "we agreed". The skill tells the agent to treat only `user` messages and executed `tool` calls as facts, to check them against the current code and git history, and to ignore pending decisions.
 
