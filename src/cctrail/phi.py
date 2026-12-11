@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from typing import Iterable
 
 from . import db as dbm
@@ -105,10 +106,27 @@ def _norm(name: str) -> str:
 
 
 def load_config() -> dict:
+    """Read ~/.cctrail/phi.json. A broken file is reported and ignored, never fatal:
+    a typo here must not stop the background ingest."""
     f = dbm.home() / "phi.json"
     if not f.exists():
         return {}
-    return json.loads(f.read_text())
+    try:
+        config = json.loads(f.read_text())
+        if not isinstance(config, dict):
+            raise ValueError("top level must be a JSON object")
+        return config
+    except (ValueError, OSError) as e:
+        print(f"cctrail: ignoring {f}: {e}", file=sys.stderr)
+        return {}
+
+
+def _compile(rx: str, where: str):
+    try:
+        return re.compile(rx, re.I)
+    except re.error as e:
+        print(f"cctrail: ignoring bad {where} pattern {rx!r} in phi.json: {e}", file=sys.stderr)
+        return None
 
 
 class Detector:
@@ -116,8 +134,10 @@ class Detector:
         config = load_config() if config is None else config
         self.rules = dict(BUILTIN)
         for name, rx in (config.get("patterns") or {}).items():
-            self.rules[name] = re.compile(rx, re.I)
-        self.ignore = [re.compile(rx, re.I) for rx in (config.get("ignore") or [])]
+            c = _compile(rx, "patterns")
+            if c:
+                self.rules[name] = c
+        self.ignore = [c for c in (_compile(rx, "ignore") for rx in (config.get("ignore") or [])) if c]
 
     def scan(self, *texts: Iterable) -> list:
         """Return the sorted reasons this text looks like PHI (empty list if none)."""
@@ -140,17 +160,41 @@ class Detector:
         return ",".join(r) if r else None
 
 
-def rescan(conn, detector: Detector | None = None) -> dict:
-    """Re-flag every stored event with the current rules. Returns counts."""
+def combine(*reason_lists) -> str | None:
+    """Merge reason lists (and comma strings) into the stored events.phi value."""
+    out = set()
+    for r in reason_lists:
+        if isinstance(r, str):
+            out.update(x for x in r.split(",") if x)
+        elif r:
+            out.update(r)
+    return ",".join(sorted(out)) if out else None
+
+
+def rescan(conn, detector: Detector | None = None, provenance=None) -> dict:
+    """Re-flag every stored event with the current rules. Returns counts.
+
+    Goes transcript by transcript in event order, because the provenance rules
+    depend on what came earlier (which call produced a result, whether production
+    output was read earlier in the turn). Each file's final provenance state is
+    saved so incremental ingest continues from it."""
+    from .provenance import Provenance, dump_state
+
     det = detector or Detector()
+    prov = provenance or Provenance(load_config())
     counts = {"events": 0, "flagged": 0, "changed": 0}
-    rows = conn.execute("SELECT id, text, paths, phi FROM events").fetchall()
-    for r in rows:
-        counts["events"] += 1
-        new = det.flag(r["text"], r["paths"])
-        if new:
-            counts["flagged"] += 1
-        if new != r["phi"]:
-            conn.execute("UPDATE events SET phi=? WHERE id=?", (new, r["id"]))
-            counts["changed"] += 1
+    sources = [r[0] for r in conn.execute("SELECT DISTINCT source FROM events")]
+    for source in sources:
+        st = Provenance.new_state()
+        rows = conn.execute("SELECT id, role, tool, text, paths, call_id, phi FROM events "
+                            "WHERE source=? ORDER BY id", (source,)).fetchall()
+        for r in rows:
+            counts["events"] += 1
+            new = combine(det.scan(r["text"], r["paths"]), prov.step(st, r))
+            if new:
+                counts["flagged"] += 1
+            if new != r["phi"]:
+                conn.execute("UPDATE events SET phi=? WHERE id=?", (new, r["id"]))
+                counts["changed"] += 1
+        conn.execute("UPDATE files SET prov_state=? WHERE path=?", (dump_state(st), source))
     return counts

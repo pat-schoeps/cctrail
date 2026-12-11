@@ -68,7 +68,9 @@ cctrail timeline 5a8f7fd4                        # map of one session: prompts, 
 cctrail read 48213 -B 4 -A 20                    # verbatim turns around event #48213
 cctrail read -s 5a8f7fd4 -A 40                   # last 40 events of a session
 cctrail sql "select role, count(*) from events group by 1"
-cctrail read 48213 --phi                         # show an event withheld as possible PHI (you, not /recall)
+cctrail sessions --account me@company.com       # sessions run under one Claude account
+cctrail accounts                                 # Claude accounts seen, with emails and session counts
+cctrail read 48213 --phi                         # show an event withheld as possible PHI (terminal only)
 cctrail phi-scan                                 # re-flag every event after editing ~/.cctrail/phi.json
 cctrail schema                                   # tables, roles and kinds
 ```
@@ -85,8 +87,9 @@ In Claude Code: `/recall what did we change in the billing webhook last week`. T
 ~/.claude/projects/**/*.jsonl  ──(launchd every 2 min, or any read command)──▶  ~/.cctrail/cctrail.db
                                                                                  ├─ events      (one row per prompt / reply / tool call / ...)
                                                                                  ├─ events_fts  (FTS5 over events.text + events.paths)
-                                                                                 ├─ sessions    (derived: workspace, cwd, first/last ts, title, counts)
-                                                                                 └─ files       (byte offset reached in each transcript)
+                                                                                 ├─ sessions    (derived: workspace, cwd, account, first/last ts, title, counts)
+                                                                                 ├─ accounts    (Claude account UUID -> email, label, org)
+                                                                                 └─ files       (byte offset and carried state per transcript)
 ```
 
 - **Incremental:** transcripts only grow, so each file's byte offset is stored and only new complete lines are read. A partially written last line waits for the next run. A file that shrinks is purged and re-read.
@@ -128,15 +131,21 @@ Note: Claude Code's AI-generated session title is set once and rarely updated, s
 bin/cctrail              launcher (runs src/ with no install step; honors $CCTRAIL_PYTHON)
 src/cctrail/parse.py     JSONL entry -> normalized events (the only format-specific code)
 src/cctrail/ingest.py    incremental ingest, purge-on-truncate, session refresh, lock
-src/cctrail/db.py        schema, paths, workspace mapping
-src/cctrail/phi.py       possible-PHI screen (patterns, ~/.cctrail/phi.json, rescan)
-src/cctrail/cli.py       commands: ingest, search, read, sessions, timeline, sql, phi-scan, schema, stats
+src/cctrail/db.py        schema, upgrades, paths, workspace mapping
+src/cctrail/phi.py       possible-PHI content screen (patterns, ~/.cctrail/phi.json, rescan)
+src/cctrail/provenance.py  possible-PHI by source: production-access output and Claude's replies after it
+src/cctrail/guard.py     enforcement: --phi needs a terminal; `sql` redacts flagged text
+src/cctrail/accounts.py  Claude account per session; emails from ~/.claude.json and ~/.cctrail/accounts.json
+src/cctrail/cli.py       commands: ingest, search, read, sessions, timeline
+src/cctrail/admin.py     commands: sql, accounts, phi-scan, schema, stats
 skill/recall/SKILL.md    the /recall skill
 scripts/install.sh       installer (symlinks, retention setting, backfill, launchd)
-tests/test_cctrail.py    unittest suite (no dependencies)
+tests/                   unittest suites (no dependencies)
 ```
 
-Environment overrides: `CCTRAIL_HOME` (default `~/.cctrail`), `CCTRAIL_PROJECTS` (default `~/.claude/projects`), `CCTRAIL_PYTHON` (interpreter used by `bin/cctrail`).
+Environment overrides: `CCTRAIL_HOME` (default `~/.cctrail`), `CCTRAIL_PROJECTS` (default `~/.claude/projects`), `CCTRAIL_PYTHON` (interpreter used by `bin/cctrail`), `CCTRAIL_CLAUDE_JSON` (default `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`).
+
+**The background job runs the code checked out in this folder.** Checking out a branch here puts it live on the next run (within 2 minutes), including any index upgrade it carries. To try a branch without that, use a separate clone or worktree with its own `CCTRAIL_HOME`.
 
 ## Maintenance
 
@@ -166,23 +175,49 @@ Everything except the launchd step works unchanged. Instead of the plist, add a 
 
 ## Possible PHI
 
-Sessions on healthcare work can pick up protected health information: a query result pasted into a prompt, a `psql` call's output, an API response with a member record. cctrail flags those events at ingest so `/recall` skips them.
+Sessions on healthcare work can pick up protected health information: a query result pasted into a prompt, production console output, an API response with a member record. cctrail flags those events at ingest so `/recall` skips them. Two independent screens write reasons to `events.phi` (NULL when nothing was found).
 
-- **What's flagged:** each event's text is screened by `src/cctrail/phi.py`. Reasons are stored in `events.phi` (NULL when nothing was found):
-  - `ssn`: a US Social Security number.
-  - `dob`: a date next to a date-of-birth label (`DOB: 03/14/1988`, `"date_of_birth": "1990-02-01"`).
-  - `record_id`: a member, patient, subscriber, policy, MRN, Medicare or Medicaid number (the label plus an id with at least 4 digits).
-  - `record`: two person fields (name, DOB, phone, email, address, member id…), or one person field and one care field (diagnosis, medication, dose, weight, labs…), with real values. JSON, `key: value`, Ruby/Python reprs and query output tables all count. Field names in code, types and schemas (`first_name: string`, `dob DATE`, `first_name: member.first_name`) don't, and neither do obvious test values (`"Test"`, `example.com`).
-- **What happens to flagged events:** they stay in the index. `search`, `read` and `timeline` print `[withheld: possible PHI (…)]` in place of their text, and `search` reports how many matches it held back. Session titles that were flagged are left out of `sessions`. Pass `--phi` to see them yourself. The `/recall` skill tells Claude never to pass `--phi`, to add `phi IS NULL` to its SQL, and to point you at a withheld event's id instead of reading it.
-- **Your own rules:** add patterns for your own identifiers, or ignore known false positives, in `~/.cctrail/phi.json`, then run `cctrail phi-scan` to re-flag everything already indexed:
+**1. By content** (`src/cctrail/phi.py`): structured identifiers.
+- `ssn`: a US Social Security number.
+- `dob`: a date next to a date-of-birth label (`DOB: 03/14/1988`, `"date_of_birth": "1990-02-01"`).
+- `record_id`: a member, patient, subscriber, policy, MRN, Medicare or Medicaid number (the label plus an id with at least 4 digits).
+- `record`: two person fields (name, DOB, phone, email, address, member id…), or one person field and one care field (diagnosis, medication, dose, weight, labs…), with real values, in JSON, `key: value`, Ruby/Python reprs or query output tables. Field names in code, types and schemas don't count, and neither do obvious test values.
+
+**2. By source** (`src/cctrail/provenance.py`): where the data came from, which catches prose the content screen can't ("she had nausea after the dose increase").
+- `prod_output`: the output of a tool call that reads a production system. Results are matched to their call by id, so parallel calls are handled.
+- `after_prod`: Claude's reply text after reading production output, until your next prompt (it summarizes that output), and compaction summaries of a session that read production output.
+- Built-in rules cover generic production access: `aptible ssh|logs|db:*`, `heroku run|logs|pg:psql`, `fly ssh|logs`, `rails … -e production` / `RAILS_ENV=production`, `psql|mysql|… prod`, `kubectl exec|logs … prod`, and bucket copies with `phi`/`prod` in the name.
+- **Most real production access doesn't say "prod"** (a cloud log query, a vendor API, an internal API host, a helper script), so add your own rules. They're regexes over the Bash command, or over the tool name for MCP tools:
 
   ```json
-  { "patterns": { "acme_member": "\\bAM-\\d{6}\\b" }, "ignore": ["\\bsandbox-member\\b"] }
+  {
+    "sensitive_commands": ["\\baws\\s+logs\\s+(?:start-query|filter-log-events)\\b", "(?<![\\w-])api\\.acme-health\\.com"],
+    "sensitive_tools": ["^mcp__ehr__"]
+  }
   ```
 
-- **Limits:** this is a screen for structured identifiers, not de-identification. It misses clinical details written as prose with no identifier next to them ("the patient in Ohio on 2.4 mg had nausea"), names on their own, and identifier formats it doesn't know. Tool output is stored truncated to 600 characters, so only what was stored is screened. The flag hides text from `/recall`; it doesn't remove it from the database (see Privacy below).
+**What happens to flagged events.** They stay in the index. `search`, `read` and `timeline` print `[withheld: possible PHI (…)]` in place of their text, `search` reports how many matches it held back, and flagged titles are left out of session listings. This is enforced in code (`src/cctrail/guard.py`), not only by the skill's instructions:
+- `--phi` (show flagged text) only works when cctrail runs in an interactive terminal. An agent's shell tool has none, so `/recall` gets an error even if it tries.
+- `cctrail sql` returns `[withheld: possible PHI]` for the text and paths of flagged events. Reading `main.events` or `events_fts` directly returns NULL for those columns, and `snippet()`, `highlight()` and `ATTACH` are refused. `cctrail sql --phi` (terminal only) turns this off.
+- These guards stop an agent reaching flagged text *through cctrail*. They aren't a sandbox: a process that fakes a terminal or opens the database file itself can still read it.
 
-Existing indexes are upgraded in place on the next run (schema `user_version` 2) and every stored event is screened once. Event IDs stay the same.
+**Your rules.** `~/.cctrail/phi.json` takes `patterns` (extra content rules), `ignore` (known false positives), `sensitive_commands` and `sensitive_tools`. After editing it, run `cctrail phi-scan` to re-flag everything already indexed. A broken file or a bad regex is reported in `~/.cctrail/ingest.log` and skipped; it never stops indexing.
+
+**Limits.** Neither screen is de-identification. Not caught: PHI you paste yourself as prose (a Slack thread), production data reached through a command the rules don't know (check `cctrail sql "select text from events where role='tool' and tool='Bash' and phi is null"` for commands to add), and a subagent's report to its parent session after the subagent read production. Tool output is stored truncated to 600 characters, so only that much is screened. Flags hide text from `/recall`; they don't remove it from the database (see Privacy below).
+
+## Claude accounts
+
+Each event and session records the Claude account it ran under (`events.account`, `sessions.account_uuid`), so you can scope searches: `cctrail search … --account you@company.com` or `cctrail sessions --account work`. Transcripts only contain the account's UUID. Emails come from:
+
+1. `~/.cctrail/accounts.json`, your own mapping (UUID or a prefix of at least 8 characters, as `cctrail accounts` prints them):
+   ```json
+   { "ae521d83": "you@company.com", "da0025ed": { "email": "you@gmail.com", "label": "personal" } }
+   ```
+2. Claude Code's `~/.claude.json`, which knows the accounts that have logged in on this machine. Only its account fields are read.
+
+`cctrail accounts` lists every account seen, with email, label, session counts and workspaces, and points out unmapped ones. Sessions older than Claude Code's owner records have no account.
+
+Existing indexes are upgraded in place on the next run (schema `user_version` 3): call ids and accounts are filled in from the transcripts that still exist, and every stored event is screened again. Event IDs stay the same.
 
 ## Privacy
 
