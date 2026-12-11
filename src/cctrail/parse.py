@@ -139,6 +139,7 @@ def parse_entry(e: dict, sidechain: bool = False) -> list:
         "tool": None,
         "paths": None,
         "indexed": True,
+        "call_id": None,
     }
 
     def ev(i, **kw):
@@ -163,7 +164,7 @@ def parse_entry(e: dict, sidechain: bool = False) -> list:
             bt = b.get("type")
             if bt == "tool_result":
                 out.append(ev(i, role="result", kind="error" if b.get("is_error") else "result",
-                              text=_result_text(b), indexed=False))
+                              text=_result_text(b), indexed=False, call_id=b.get("tool_use_id")))
             elif bt == "text":
                 texts.append(b.get("text", ""))
             elif bt == "image":
@@ -189,7 +190,7 @@ def parse_entry(e: dict, sidechain: bool = False) -> list:
             elif bt == "tool_use":
                 text, paths = summarize_call(b.get("name", ""), b.get("input"))
                 out.append(ev(i, role="tool", kind="call", tool=b.get("name"),
-                              paths="\n".join(paths) or None, text=text))
+                              paths="\n".join(paths) or None, text=text, call_id=b.get("id")))
         # thinking blocks are deliberately skipped: speculation, not decisions
         return out
 

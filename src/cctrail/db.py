@@ -15,7 +15,9 @@ CREATE TABLE IF NOT EXISTS files(
   last_ts TEXT,
   last_cwd TEXT,
   ingested_at TEXT,
-  in_recall INTEGER NOT NULL DEFAULT 0
+  in_recall INTEGER NOT NULL DEFAULT 0,
+  prov_state TEXT,
+  last_account TEXT
 );
 CREATE TABLE IF NOT EXISTS sessions(
   session_id TEXT PRIMARY KEY,
@@ -28,7 +30,16 @@ CREATE TABLE IF NOT EXISTS sessions(
   agent_name TEXT,
   n_titles INTEGER NOT NULL DEFAULT 0,
   n_prompts INTEGER NOT NULL DEFAULT 0,
-  n_events INTEGER NOT NULL DEFAULT 0
+  n_events INTEGER NOT NULL DEFAULT 0,
+  account_uuid TEXT
+);
+CREATE TABLE IF NOT EXISTS accounts(
+  account_uuid TEXT PRIMARY KEY,
+  org_uuid TEXT,
+  email TEXT,
+  label TEXT,
+  org_name TEXT,
+  source TEXT
 );
 CREATE TABLE IF NOT EXISTS events(
   id INTEGER PRIMARY KEY,
@@ -46,7 +57,9 @@ CREATE TABLE IF NOT EXISTS events(
   sidechain INTEGER NOT NULL DEFAULT 0,
   indexed INTEGER NOT NULL DEFAULT 0,
   uuid TEXT UNIQUE,
-  phi TEXT
+  phi TEXT,
+  call_id TEXT,
+  account TEXT
 );
 CREATE INDEX IF NOT EXISTS ev_session ON events(session_id, id);
 CREATE INDEX IF NOT EXISTS ev_source ON events(source, id);
@@ -71,6 +84,15 @@ def projects_root() -> Path:
     return Path(os.environ.get("CCTRAIL_PROJECTS", str(Path.home() / ".claude" / "projects")))
 
 
+# Read-only connections opened by CLI commands; cli.main() closes them on exit.
+OPEN_READERS: list = []
+
+
+def close_readers() -> None:
+    while OPEN_READERS:
+        OPEN_READERS.pop().close()
+
+
 def connect(path: Path | None = None, readonly: bool = False) -> sqlite3.Connection:
     p = Path(path or db_path())
     if readonly:
@@ -78,6 +100,7 @@ def connect(path: Path | None = None, readonly: bool = False) -> sqlite3.Connect
             raise SystemExit(f"no index at {p}; run `cctrail ingest` first")
         conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=15)
         conn.execute("PRAGMA query_only=1")
+        OPEN_READERS.append(conn)
     else:
         p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         conn = sqlite3.connect(str(p), timeout=15)
@@ -89,23 +112,33 @@ def connect(path: Path | None = None, readonly: bool = False) -> sqlite3.Connect
     return conn
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+# Columns added after v0, so older indexes can be upgraded with ALTER TABLE.
+ADDED_COLUMNS = {
+    "files": [("in_recall", "INTEGER NOT NULL DEFAULT 0"), ("prov_state", "TEXT"), ("last_account", "TEXT")],
+    "events": [("phi", "TEXT"), ("call_id", "TEXT"), ("account", "TEXT")],
+    "sessions": [("account_uuid", "TEXT")],
+}
 
 
 def migrate(conn: sqlite3.Connection) -> None:
     """Upgrade an existing index in place (event ids stay stable)."""
     version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version >= SCHEMA_VERSION:
+        return
+    for table, cols in ADDED_COLUMNS.items():
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, decl in cols:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    conn.execute("CREATE INDEX IF NOT EXISTS ev_account ON events(account, ts)")
     if version < 1:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(files)")}
-        if "in_recall" not in cols:
-            conn.execute("ALTER TABLE files ADD COLUMN in_recall INTEGER NOT NULL DEFAULT 0")
         backfill_recall(conn)
-    if version < 2:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(events)")}
-        if "phi" not in cols:
-            conn.execute("ALTER TABLE events ADD COLUMN phi TEXT")
-        from .phi import rescan
-        rescan(conn)
+    if version < 3:
+        # v2 added PHI flags, v3 call ids, accounts and provenance flags: one pass covers both.
+        from .ingest import backfill_v3
+        backfill_v3(conn)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     conn.commit()
 

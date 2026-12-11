@@ -9,8 +9,10 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from . import accounts as acc
 from . import db as dbm
-from .ingest import locked_ingest, locked_rescan
+from .guard import require_terminal
+from .ingest import locked_ingest
 
 # bm25 scores are negative (lower is better); multiplying by >1 promotes a role.
 ROLE_WEIGHT = {"user": 1.6, "meta": 1.4, "assistant": 1.2, "summary": 1.0, "tool": 1.0,
@@ -102,7 +104,16 @@ def event_filters(a, alias: str = "e"):
         params.append(a.session + "%")
     if getattr(a, "main_only", False):
         where.append(f"{alias}.sidechain = 0")
+    if getattr(a, "account", None):
+        frag, ps = acc.account_filter(f"{alias}.account", a.account)
+        where.append(frag)
+        params += ps
     return where, params
+
+
+def check_phi_flag(a) -> None:
+    if getattr(a, "phi", False):
+        require_terminal()
 
 
 def resolve_session(conn, prefix: str) -> str:
@@ -116,10 +127,10 @@ def resolve_session(conn, prefix: str) -> str:
 
 
 def topic_at(conn, sid: str, eid: int):
-    row = conn.execute("SELECT text FROM events WHERE session_id=? AND kind='title' AND id<=? "
-                       "ORDER BY id DESC LIMIT 1", (sid, eid)).fetchone()
+    row = conn.execute("SELECT text FROM events WHERE session_id=? AND kind='title' AND phi IS NULL "
+                       "AND id<=? ORDER BY id DESC LIMIT 1", (sid, eid)).fetchone()
     if not row:
-        row = conn.execute("SELECT text FROM events WHERE session_id=? AND kind='title' "
+        row = conn.execute("SELECT text FROM events WHERE session_id=? AND kind='title' AND phi IS NULL "
                            "ORDER BY id LIMIT 1", (sid,)).fetchone()
     return row[0] if row else None
 
@@ -143,6 +154,7 @@ def cmd_ingest(a) -> int:
 
 
 def cmd_search(a) -> int:
+    check_phi_flag(a)
     maybe_ingest(a)
     conn = dbm.connect(readonly=True)
     q = " ".join(a.query)
@@ -185,7 +197,8 @@ def cmd_search(a) -> int:
         for sid, g in list(groups.items())[: a.limit]:
             s = conn.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
             b = g["best"]
-            print(f"{sid}  {s['workspace'] if s else '?'}  {short_path(s['cwd'] if s else b['cwd'])}")
+            print(f"{sid}  {s['workspace'] if s else '?'}  {short_path(s['cwd'] if s else b['cwd'])}"
+                  f"  account: {acc.display(conn, s['account_uuid'] if s else None)}")
             print(f"  hits {g['n']} ({g['users']} in your prompts), {local(g['first'])} → {local(g['last'])}"
                   f"   session last active {local(s['last_ts'] if s else None)}")
             print(f"  topic at best hit: {one_line(topic_at(conn, sid, b['id']), 90)!s}"
@@ -225,7 +238,8 @@ def _print_session_header(conn, sid: str, eid=None) -> None:
         print(f"── session {sid}")
         return
     topic = topic_at(conn, sid, eid) if eid else s["title"]
-    print(f"── session {sid}  [{s['workspace']}]  {short_path(s['cwd'])}")
+    print(f"── session {sid}  [{s['workspace']}]  {short_path(s['cwd'])}  ·  "
+          f"account: {acc.display(conn, s['account_uuid'])}")
     print(f"   {local(s['first_ts'])} → {local(s['last_ts'])}  ·  {s['n_prompts']} prompts  ·  "
           f"{s['n_titles']} topic labels  ·  name: {s['agent_name'] or '-'}")
     print(f"   topic here: {one_line(topic, 100)}   | latest: {one_line(s['title'], 80)}")
@@ -235,6 +249,7 @@ def _print_session_header(conn, sid: str, eid=None) -> None:
 
 
 def cmd_read(a) -> int:
+    check_phi_flag(a)
     maybe_ingest(a)
     conn = dbm.connect(readonly=True)
     roles = list(DEFAULT_READ_ROLES) + (["result"] if a.results else [])
@@ -292,17 +307,23 @@ def cmd_sessions(a) -> int:
         where.append("EXISTS (SELECT 1 FROM events t WHERE t.session_id=s.session_id "
                      "AND t.kind IN ('title','name') AND t.text LIKE ?)")
         params.append(f"%{a.query}%")
+    if a.account:
+        frag, ps = acc.account_filter("s.account_uuid", a.account)
+        where.append(frag)
+        params += ps
     where.append("s.n_prompts > 0")
     sql = (f"SELECT * FROM sessions s WHERE {' AND '.join(where)} ORDER BY s.last_ts DESC LIMIT ?")
     for s in conn.execute(sql, [*params, a.limit]):
         name = f"  name={s['agent_name']}" if s["agent_name"] else ""
-        print(f"{s['session_id']}  {local(s['last_ts'])}  [{s['workspace']}] {short_path(s['cwd'])}")
+        print(f"{s['session_id']}  {local(s['last_ts'])}  [{s['workspace']}] {short_path(s['cwd'])}"
+              f"  account: {acc.display(conn, s['account_uuid'])}")
         print(f"    {s['n_prompts']} prompts, {s['n_titles']} topics since {local(s['first_ts'])}{name}")
         print(f"    latest topic: {one_line(s['title'], 110)}\n")
     return 0
 
 
 def cmd_timeline(a) -> int:
+    check_phi_flag(a)
     maybe_ingest(a)
     conn = dbm.connect(readonly=True)
     sid = resolve_session(conn, a.session)
@@ -339,75 +360,6 @@ def cmd_timeline(a) -> int:
     return 0
 
 
-def cmd_sql(a) -> int:
-    maybe_ingest(a)
-    conn = dbm.connect(readonly=True)
-    cur = conn.execute(a.query)
-    cols = [d[0] for d in cur.description or []]
-    if cols:
-        print("\t".join(cols))
-    n = 0
-    for row in cur:
-        n += 1
-        if n > a.max_rows:
-            print(f"… truncated at {a.max_rows} rows (--max-rows)")
-            break
-        cells = ["" if v is None else str(v) for v in row]
-        if a.width:
-            cells = [one_line(c, a.width) for c in cells]
-        print("\t".join(cells))
-    return 0
-
-
-def cmd_phi_scan(a) -> int:
-    counts = locked_rescan()
-    print(f"scanned {counts['events']} events: {counts['flagged']} flagged as possible PHI, "
-          f"{counts['changed']} changed")
-    conn = dbm.connect(readonly=True)
-    reasons: dict = {}
-    for (p,) in conn.execute("SELECT phi FROM events WHERE phi IS NOT NULL"):
-        for r in p.split(","):
-            reasons[r] = reasons.get(r, 0) + 1
-    for r, n in sorted(reasons.items(), key=lambda x: -x[1]):
-        print(f"  {r}\t{n}")
-    return 0
-
-
-def cmd_schema(a) -> int:
-    conn = dbm.connect(readonly=True)
-    for (sql,) in conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name IN "
-                               "('sessions','events','files') ORDER BY name"):
-        print(sql + ";\n")
-    print("-- events_fts: FTS5(text, paths) over events where indexed=1; join on events_fts.rowid = events.id")
-    print("-- ts are UTC ISO-8601 strings ('2026-12-07T15:04:05.123Z'); compare as text")
-    print("-- roles: user (human typed) | assistant (Claude reply) | tool (tool call: Edit/Write/Bash...)")
-    print("--        result (truncated tool output, not FTS-indexed) | summary (compaction summary)")
-    print("--        delegated (Claude's prompt to a subagent) | subagent (subagent reply) | meta")
-    print("-- kinds: prompt, command (/slash), shell (!cmd), text, call, result, error, title, name, pr, compact")
-    print("-- phi: NULL, or comma list of reasons the event may contain PHI (ssn, dob, record_id, record, ...).")
-    print("--      Add `AND phi IS NULL` to every query that returns text.\n")
-    print("role\tkind\tcount")
-    for r in conn.execute("SELECT role, kind, count(*) FROM events GROUP BY 1,2 ORDER BY 3 DESC"):
-        print(f"{r[0]}\t{r[1]}\t{r[2]}")
-    return 0
-
-
-def cmd_stats(a) -> int:
-    conn = dbm.connect(readonly=True)
-    n_ev = conn.execute("SELECT count(*) FROM events").fetchone()[0]
-    n_fts = conn.execute("SELECT count(*) FROM events WHERE indexed=1").fetchone()[0]
-    n_phi = conn.execute("SELECT count(*) FROM events WHERE phi IS NOT NULL").fetchone()[0]
-    last = conn.execute("SELECT max(ingested_at) FROM files").fetchone()[0]
-    size = os.path.getsize(dbm.db_path()) / 1e6
-    print(f"db {dbm.db_path()}  {size:.0f} MB  ·  {n_ev} events ({n_fts} searchable, {n_phi} flagged as possible PHI)"
-          f"  ·  last ingest {last}")
-    print("\nworkspace\tsessions\tprompts\tfirst\tlast")
-    for r in conn.execute("SELECT workspace, count(*), sum(n_prompts), min(first_ts), max(last_ts) "
-                          "FROM sessions GROUP BY 1 ORDER BY 5 DESC"):
-        print(f"{r[0]}\t{r[1]}\t{r[2]}\t{local(r[3])[:10]}\t{local(r[4])}")
-    return 0
-
-
 # ---------- argparse ----------
 
 def build_parser() -> argparse.ArgumentParser:
@@ -420,6 +372,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--since", help="e.g. 36h, 7d, 2w, 2026-12-01")
         sp.add_argument("--until", help="same formats as --since")
         sp.add_argument("--no-ingest", action="store_true", help="skip the quick catch-up ingest")
+        sp.add_argument("--account", help="Claude account: email, label or UUID prefix (see `cctrail accounts`)")
         if session:
             sp.add_argument("-s", "--session", help="session id prefix")
 
@@ -465,21 +418,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-ingest", action="store_true")
     sp.set_defaults(fn=cmd_timeline)
 
-    sp = sub.add_parser("sql", help="read-only SQL against the index")
-    sp.add_argument("query")
-    sp.add_argument("--max-rows", type=int, default=200)
-    sp.add_argument("--width", type=int, default=300, help="truncate cells (0 = no limit)")
-    sp.add_argument("--no-ingest", action="store_true")
-    sp.set_defaults(fn=cmd_sql)
-
-    sp = sub.add_parser("phi-scan", help="re-flag possible PHI in every event (after editing ~/.cctrail/phi.json)")
-    sp.set_defaults(fn=cmd_phi_scan)
-
-    sp = sub.add_parser("schema", help="tables, roles, and kinds")
-    sp.set_defaults(fn=cmd_schema)
-
-    sp = sub.add_parser("stats", help="index size and per-workspace counts")
-    sp.set_defaults(fn=cmd_stats)
+    from .admin import register
+    register(sub, scope)
     return p
 
 
@@ -487,8 +427,10 @@ def main(argv=None) -> int:
     a = build_parser().parse_args(argv)
     try:
         return a.fn(a)
-    except sqlite3.OperationalError as e:
+    except sqlite3.DatabaseError as e:  # includes OperationalError and authorizer refusals
         print(f"sqlite error: {e}", file=sys.stderr)
         return 2
     except BrokenPipeError:
         return 0
+    finally:
+        dbm.close_readers()

@@ -298,6 +298,12 @@ class PhiDetectorTests(unittest.TestCase):
         self.assertEqual(d.scan("ssn 123-45-6789"), [])
 
 
+def as_terminal():
+    """Pretend cctrail runs in an interactive terminal (--phi is refused otherwise)."""
+    from unittest import mock
+    return mock.patch("cctrail.guard.sys.stdin", **{"isatty.return_value": True})
+
+
 class PhiIndexTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -340,13 +346,15 @@ class PhiIndexTests(unittest.TestCase):
         self.assertIn("1 matches withheld as possible PHI", out)
         self.assertNotIn("123-45-6789", out)
         self.assertIn("drops members", out)
-        out = self.cli("search", "zebracorn", "--no-ingest", "--phi")
+        with as_terminal():
+            out = self.cli("search", "zebracorn", "--no-ingest", "--phi")
         self.assertIn("123-45-6789", out)
         out = self.cli("read", "-s", SID[:8], "--results", "--no-ingest")
         self.assertIn("withheld: possible PHI (dob, ssn)", out)
         self.assertNotIn("123-45-6789", out)
         self.assertNotIn("Jane", out)
-        self.assertIn("123-45-6789", self.cli("read", "-s", SID[:8], "--no-ingest", "--phi"))
+        with as_terminal():
+            self.assertIn("123-45-6789", self.cli("read", "-s", SID[:8], "--no-ingest", "--phi"))
         out = self.cli("timeline", SID[:8], "--no-ingest")
         self.assertIn("withheld: possible PHI", out)
         self.assertNotIn("03/14/1988", out)

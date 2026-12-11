@@ -13,17 +13,20 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import accounts as acc
 from . import db as dbm
 from .parse import parse_entry, recall_echo
-from .phi import Detector
+from .phi import Detector, combine, load_config
+from .provenance import Provenance, dump_state, load_state
 
 INSERT = """INSERT OR IGNORE INTO events
-(session_id, source, ts, role, kind, tool, paths, text, cwd, git_branch, workspace, sidechain, indexed, uuid, phi)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+(session_id, source, ts, role, kind, tool, paths, text, cwd, git_branch, workspace, sidechain, indexed, uuid, phi,
+ call_id, account)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
 
 REFRESH_SESSION = """
 INSERT INTO sessions(session_id, workspace, cwd, transcript, first_ts, last_ts, title, agent_name,
-                     n_titles, n_prompts, n_events)
+                     n_titles, n_prompts, n_events, account_uuid)
 SELECT :sid,
   COALESCE((SELECT workspace FROM events WHERE session_id=:sid AND sidechain=0 AND workspace IS NOT NULL ORDER BY id LIMIT 1),
            (SELECT workspace FROM events WHERE session_id=:sid AND workspace IS NOT NULL ORDER BY id LIMIT 1)),
@@ -36,14 +39,24 @@ SELECT :sid,
   (SELECT text FROM events WHERE session_id=:sid AND kind='name' AND phi IS NULL ORDER BY id DESC LIMIT 1),
   (SELECT count(*) FROM events WHERE session_id=:sid AND kind='title'),
   (SELECT count(*) FROM events WHERE session_id=:sid AND role='user'),
-  (SELECT count(*) FROM events WHERE session_id=:sid)
+  (SELECT count(*) FROM events WHERE session_id=:sid),
+  (SELECT account FROM events WHERE session_id=:sid AND account IS NOT NULL ORDER BY id DESC LIMIT 1)
 WHERE true
 ON CONFLICT(session_id) DO UPDATE SET
   workspace=excluded.workspace, cwd=excluded.cwd, transcript=excluded.transcript,
   first_ts=excluded.first_ts, last_ts=excluded.last_ts, title=excluded.title,
   agent_name=excluded.agent_name, n_titles=excluded.n_titles,
-  n_prompts=excluded.n_prompts, n_events=excluded.n_events
+  n_prompts=excluded.n_prompts, n_events=excluded.n_events, account_uuid=excluded.account_uuid
 """
+
+# Subagent transcripts carry no owner entry: they inherit the session's account.
+FILL_ACCOUNT = """UPDATE events SET account=(SELECT account_uuid FROM sessions WHERE session_id=:sid)
+WHERE session_id=:sid AND account IS NULL"""
+
+
+def refresh_session(conn, sid: str) -> None:
+    conn.execute(REFRESH_SESSION, {"sid": sid})
+    conn.execute(FILL_ACCOUNT, {"sid": sid})
 
 
 def discover(root: Path) -> list:
@@ -67,17 +80,23 @@ def _latest_meta(conn, sid: str, kind: str):
 
 
 def ingest_file(conn, path: str, overrides: dict, touched: set, stats: dict,
-                detector: Detector | None = None) -> None:
+                detector: Detector | None = None, prov: Provenance | None = None) -> None:
     detector = detector or Detector({})
+    prov = prov or Provenance({})
     try:
         size = os.stat(path).st_size
     except FileNotFoundError:
         return
-    row = conn.execute("SELECT offset, last_ts, last_cwd, in_recall FROM files WHERE path=?", (path,)).fetchone()
-    offset, last_ts, last_cwd, in_recall = (row[0], row[1], row[2], bool(row[3])) if row else (0, None, None, False)
+    row = conn.execute("SELECT offset, last_ts, last_cwd, in_recall, prov_state, last_account "
+                       "FROM files WHERE path=?", (path,)).fetchone()
+    if row:
+        offset, last_ts, last_cwd, in_recall = row[0], row[1], row[2], bool(row[3])
+        st, account = load_state(row[4]), row[5]
+    else:
+        offset, last_ts, last_cwd, in_recall, st, account = 0, None, None, False, Provenance.new_state(), None
     if size < offset:
         _purge(conn, path, touched)
-        offset, last_ts, last_cwd, in_recall = 0, None, None, False
+        offset, last_ts, last_cwd, in_recall, st, account = 0, None, None, False, Provenance.new_state(), None
         stats["reset"] += 1
     if size == offset:
         return
@@ -87,6 +106,7 @@ def ingest_file(conn, path: str, overrides: dict, touched: set, stats: dict,
     fallback_sid = p.parent.parent.name if sidechain else p.stem
     seen_meta: dict = {}
     added = 0
+    had_account = account is not None
     pos = offset
     with open(path, "rb") as f:
         f.seek(offset)
@@ -100,6 +120,10 @@ def ingest_file(conn, path: str, overrides: dict, touched: set, stats: dict,
                 continue
             if not isinstance(e, dict):
                 continue
+            owner = acc.owner_of(e)
+            if owner:
+                account = owner[0]
+                acc.note_owner(conn, *owner)
             for ev in parse_entry(e, sidechain):
                 sid = ev["session_id"] or fallback_sid
                 if ev["ts"]:
@@ -124,7 +148,8 @@ def ingest_file(conn, path: str, overrides: dict, touched: set, stats: dict,
                     sid, path, ev["ts"], ev["role"], ev["kind"], ev["tool"], ev["paths"], ev["text"],
                     ev["cwd"], ev["git_branch"], dbm.workspace_for(ev["cwd"], overrides),
                     int(ev["sidechain"]), int(ev["indexed"]), ev["uuid"],
-                    detector.flag(ev["text"], ev["paths"]),
+                    combine(detector.scan(ev["text"], ev["paths"]), prov.step(st, ev)),
+                    ev["call_id"], account,
                 ))
                 if cur.rowcount:
                     added += 1
@@ -133,12 +158,17 @@ def ingest_file(conn, path: str, overrides: dict, touched: set, stats: dict,
                         conn.execute("INSERT INTO events_fts(rowid, text, paths) VALUES (?,?,?)",
                                      (cur.lastrowid, ev["text"], ev["paths"]))
 
+    if account and not had_account:
+        # the owner entry can come after the first messages: give them the account too
+        conn.execute("UPDATE events SET account=? WHERE source=? AND account IS NULL", (account, path))
     conn.execute(
-        "INSERT INTO files(path, offset, size, last_ts, last_cwd, ingested_at, in_recall) VALUES (?,?,?,?,?,?,?) "
+        "INSERT INTO files(path, offset, size, last_ts, last_cwd, ingested_at, in_recall, prov_state, last_account) "
+        "VALUES (?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(path) DO UPDATE SET offset=excluded.offset, size=excluded.size, "
         "last_ts=excluded.last_ts, last_cwd=excluded.last_cwd, ingested_at=excluded.ingested_at, "
-        "in_recall=excluded.in_recall",
-        (path, pos, size, last_ts, last_cwd, datetime.now(timezone.utc).isoformat(timespec="seconds"), int(in_recall)),
+        "in_recall=excluded.in_recall, prov_state=excluded.prov_state, last_account=excluded.last_account",
+        (path, pos, size, last_ts, last_cwd, datetime.now(timezone.utc).isoformat(timespec="seconds"),
+         int(in_recall), dump_state(st), account),
     )
     conn.commit()  # one transaction per file: a crash never leaves a half-advanced offset
     if added:
@@ -151,11 +181,13 @@ def ingest(conn, root: Path | None = None, overrides: dict | None = None) -> dic
     overrides = dbm.load_overrides() if overrides is None else overrides
     stats = {"files": 0, "events": 0, "reset": 0}
     touched: set = set()
-    detector = Detector()
+    config = load_config()
+    detector, prov = Detector(config), Provenance(config)
     for path in discover(root):
-        ingest_file(conn, path, overrides, touched, stats, detector)
+        ingest_file(conn, path, overrides, touched, stats, detector, prov)
     for sid in touched:
-        conn.execute(REFRESH_SESSION, {"sid": sid})
+        refresh_session(conn, sid)
+    acc.refresh(conn)
     conn.commit()
     stats["sessions"] = len(touched)
     return stats
@@ -189,8 +221,50 @@ def locked_rescan():
     def run(conn):
         counts = rescan(conn)
         for (sid,) in conn.execute("SELECT session_id FROM sessions").fetchall():
-            conn.execute(REFRESH_SESSION, {"sid": sid})
+            refresh_session(conn, sid)
+        acc.refresh(conn)
         conn.commit()
         return counts
 
     return _locked(run, wait=True)
+
+
+def backfill_v3(conn) -> None:
+    """Upgrade to v3: fill call ids and accounts for already-indexed events by re-reading
+    the transcripts that still exist, then re-flag everything (content + provenance).
+    Events whose transcript is gone keep NULL call ids; provenance falls back to order."""
+    for path, offset in conn.execute("SELECT path, offset FROM files").fetchall():
+        if not os.path.exists(path):
+            continue
+        sidechain = "/subagents/" in path
+        account = first = None
+        updates = []
+        pos = 0
+        with open(path, "rb") as f:
+            for raw in f:
+                pos += len(raw)
+                if pos > offset:
+                    break
+                try:
+                    e = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(e, dict):
+                    continue
+                owner = acc.owner_of(e)
+                if owner:
+                    account = owner[0]
+                    first = first or account
+                    acc.note_owner(conn, *owner)
+                for ev in parse_entry(e, sidechain):
+                    if ev["uuid"]:
+                        updates.append((ev["call_id"], account, ev["uuid"], path))
+        conn.executemany("UPDATE events SET call_id=?, account=? WHERE uuid=? AND source=?", updates)
+        if first:
+            conn.execute("UPDATE events SET account=? WHERE source=? AND account IS NULL", (first, path))
+        conn.execute("UPDATE files SET last_account=? WHERE path=?", (account, path))
+    from .phi import rescan
+    rescan(conn)
+    for (sid,) in conn.execute("SELECT session_id FROM sessions").fetchall():
+        refresh_session(conn, sid)
+    acc.refresh(conn)

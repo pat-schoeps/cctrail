@@ -15,19 +15,21 @@ The user wants context from earlier Claude Code sessions: **$ARGUMENTS**
 ## Commands
 
 - `cctrail sessions [-w WS] [-p PATH] [--since 7d] [-q TITLE_TEXT]`: recent sessions. Titles are set once and rarely updated, so a session's title often says little about what it covers later.
-- `cctrail search QUERY [-w WS] [-p PATH] [--since 7d] [--role user,tool] [-b]`: ranked hits with snippets. `-b` groups hits by session. FTS5 syntax: `stripe webhook` (both), `"exact phrase"`, `migrat*`, `stripe OR billing`, `NEAR(retry webhook, 8)`, `billing NOT invoice`.
+- `cctrail search QUERY [-w WS] [-p PATH] [--account EMAIL] [--since 7d] [--role user,tool] [-b]`: ranked hits with snippets. `-b` groups hits by session. FTS5 syntax: `stripe webhook` (both), `"exact phrase"`, `migrat*`, `stripe OR billing`, `NEAR(retry webhook, 8)`, `billing NOT invoice`.
 - `cctrail timeline SESSION [--since 3d]`: the session's map, with every user prompt, /clear, compaction and PR, grouped by day. Use it to find the stretch of a long, drifting session that matters.
 - `cctrail read EVENT_ID [-B 4 -A 12] [--chars 0] [--results]`: verbatim turns around a hit. `--results` adds truncated tool output.
 - `cctrail sql "SELECT ..."`: read-only SQL. Run `cctrail schema` first to see the tables, roles and kinds.
 
 ## Possible PHI
 
-Events that look like they contain protected health information (SSNs, dates of birth, member or record numbers, patient records from query output or API responses) are flagged when they are indexed. `search`, `read` and `timeline` withhold their text and print `[withheld: possible PHI (...)]` instead, and `search` says how many matches it held back.
+Events that may contain protected health information are flagged when they are indexed: by content (SSNs, dates of birth, member or record numbers, patient records) and by source (output of production consoles, databases, logs and patient-data APIs, and Claude's replies after reading it in the same turn). `search`, `read` and `timeline` print `[withheld: possible PHI (...)]` in place of their text, `search` says how many matches it held back, and `cctrail sql` returns `[withheld: possible PHI]` for their text.
 
-- Never pass `--phi`. That flag is for the user, in their own terminal.
-- In `cctrail sql`, add `AND phi IS NULL` to every query that returns `text` or `paths`. Counting or listing ids of flagged events is fine.
-- If a withheld event looks central to the answer, say so with its event ID and let the user read it themselves (`cctrail read <id> --phi`). Don't try to reconstruct it from nearby events.
-- The screen is pattern-based and misses things. If an unflagged event still shows a patient's details, don't repeat them in your report; describe the work without them.
+- Don't try to get around a withheld event (`--phi` is refused outside the user's own terminal anyway). If one looks central to the answer, give its event ID and say the user can read it with `cctrail read <id> --phi`. Don't reconstruct it from nearby events.
+- The screens miss things. If an unflagged event shows a patient's details, don't repeat them in your report; describe the work without them.
+
+## Accounts
+
+Each session records the Claude account it ran under. If the user names an account, company login or email, scope with `--account <email or label>` on `search` and `sessions`. `cctrail accounts` lists them.
 
 Workspaces (`-w`) are the top-level folder under `~` (`cctrail stats` lists them). Default to the workspace of the current directory unless the user says otherwise.
 
