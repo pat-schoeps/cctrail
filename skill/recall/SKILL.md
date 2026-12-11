@@ -20,6 +20,15 @@ The user wants context from earlier Claude Code sessions: **$ARGUMENTS**
 - `cctrail read EVENT_ID [-B 4 -A 12] [--chars 0] [--results]`: verbatim turns around a hit. `--results` adds truncated tool output.
 - `cctrail sql "SELECT ..."`: read-only SQL. Run `cctrail schema` first to see the tables, roles and kinds.
 
+## Possible PHI
+
+Events that look like they contain protected health information (SSNs, dates of birth, member or record numbers, patient records from query output or API responses) are flagged when they are indexed. `search`, `read` and `timeline` withhold their text and print `[withheld: possible PHI (...)]` instead, and `search` says how many matches it held back.
+
+- Never pass `--phi`. That flag is for the user, in their own terminal.
+- In `cctrail sql`, add `AND phi IS NULL` to every query that returns `text` or `paths`. Counting or listing ids of flagged events is fine.
+- If a withheld event looks central to the answer, say so with its event ID and let the user read it themselves (`cctrail read <id> --phi`). Don't try to reconstruct it from nearby events.
+- The screen is pattern-based and misses things. If an unflagged event still shows a patient's details, don't repeat them in your report; describe the work without them.
+
 Workspaces (`-w`) are the top-level folder under `~` (`cctrail stats` lists them). Default to the workspace of the current directory unless the user says otherwise.
 
 ## Searching

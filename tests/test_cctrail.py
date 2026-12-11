@@ -246,6 +246,128 @@ class RecallSuppressionTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], dbm.SCHEMA_VERSION)
 
 
+PHI = [
+    user("p1", "why does the eligibility sync fail for this member?"),
+    bash("p2", "psql -c 'select id, first_name, last_name, medication from members limit 1'"),
+    user("p3", [{"type": "tool_result", "tool_use_id": "p2", "content":
+                 " id | first_name | last_name | medication\n----+------------+-----------+-----------\n"
+                 "  3 | Jane       | Doe       | sema\n"}]),
+    user("p4", "her DOB: 03/14/1988 and ssn 123-45-6789, retry the zebracorn sync"),
+    assistant("p5", [{"type": "text", "text": "The zebracorn sync drops members without a plan."}]),
+    assistant("p6", [{"type": "tool_use", "id": "p6", "name": "Edit",
+                      "input": {"file_path": "/r/sync.rb", "old_string": "first_name: string",
+                                "new_string": "first_name: member.first_name,\nlast_name: member.last_name,"}}]),
+]
+
+
+class PhiDetectorTests(unittest.TestCase):
+    def setUp(self):
+        from cctrail.phi import Detector
+        self.d = Detector({})
+
+    def test_identifiers(self):
+        self.assertEqual(self.d.scan("ssn 123-45-6789"), ["ssn"])
+        self.assertEqual(self.d.scan("DOB: 03/14/1988"), ["dob"])
+        self.assertEqual(self.d.scan('{"date_of_birth": "1990-02-01"}'), ["dob"])
+        self.assertEqual(self.d.scan("member id: QH-2049381"), ["record_id"])
+
+    def test_records(self):
+        self.assertEqual(self.d.scan('{"first_name": "Jane", "last_name": "Doe"}'), ["record"])
+        self.assertEqual(self.d.scan('{"email": "jane@x.com", "medication": "semaglutide"}'), ["record"])
+        self.assertEqual(self.d.scan("first_name: Jane\nlast_name: Doe\n"), ["record"])
+        self.assertEqual(self.d.scan(PHI[2]["message"]["content"][0]["content"]), ["record"])
+
+    def test_code_and_noise_are_not_flagged(self):
+        for text in [
+            "version 2026-12-07, call 212-555-0101, id 000-12-3456",
+            "first_name: string; last_name: string; dob: Date; medication: z.string()",
+            "CREATE TABLE members (first_name TEXT, last_name TEXT, dob DATE)",
+            "return { first_name: firstName, last_name: lastName }",
+            'first_name = request.form["first"]\nlast_name = request.form["last"]',
+            'create(:member, first_name: "Test", email: "t@example.com")',
+            " column_name | data_type\n-------------+----------\n first_name  | text\n last_name   | text\n",
+            "git config user.email pat@x.com",
+            "Fix the stripe webhook retry bug in billing",
+        ]:
+            self.assertEqual(self.d.scan(text), [], text)
+
+    def test_config_patterns_and_ignore(self):
+        from cctrail.phi import Detector
+        d = Detector({"patterns": {"acme_member": r"\bAM-\d{6}\b"}, "ignore": [r"\b123-45-6789\b"]})
+        self.assertEqual(d.scan("AM-123456"), ["acme_member"])
+        self.assertEqual(d.scan("ssn 123-45-6789"), [])
+
+
+class PhiIndexTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = Path(self.tmp.name)
+        self.root = t / "projects"
+        (self.root / "p").mkdir(parents=True)
+        write(self.root / "p" / f"{SID}.jsonl", PHI)
+        os.environ["CCTRAIL_HOME"] = str(t / "home")
+        self.conn = dbm.connect()
+        ingest(self.conn, self.root, {})
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+        os.environ.pop("CCTRAIL_HOME", None)
+
+    def flags(self):
+        return {r["uuid"].split(":")[0] + ("r" if r["role"] == "result" else ""): r["phi"] for r in
+                self.conn.execute("SELECT uuid, role, phi FROM events")}
+
+    def cli(self, *args):
+        from cctrail.cli import main
+        buf, err = io.StringIO(), io.StringIO()
+        from contextlib import redirect_stderr
+        with redirect_stdout(buf), redirect_stderr(err):
+            main(list(args))
+        return buf.getvalue() + err.getvalue()
+
+    def test_flagged_at_ingest(self):
+        f = self.flags()
+        self.assertIsNone(f["p1"])
+        self.assertIsNone(f["p2"])          # the query text names fields but holds no values
+        self.assertEqual(f["p3r"], "record")  # the query output does
+        self.assertEqual(f["p4"], "dob,ssn")
+        self.assertIsNone(f["p5"])
+        self.assertIsNone(f["p6"])          # code that maps fields is not a record
+
+    def test_search_read_timeline_withhold(self):
+        out = self.cli("search", "zebracorn", "--no-ingest")
+        self.assertIn("1 matches withheld as possible PHI", out)
+        self.assertNotIn("123-45-6789", out)
+        self.assertIn("drops members", out)
+        out = self.cli("search", "zebracorn", "--no-ingest", "--phi")
+        self.assertIn("123-45-6789", out)
+        out = self.cli("read", "-s", SID[:8], "--results", "--no-ingest")
+        self.assertIn("withheld: possible PHI (dob, ssn)", out)
+        self.assertNotIn("123-45-6789", out)
+        self.assertNotIn("Jane", out)
+        self.assertIn("123-45-6789", self.cli("read", "-s", SID[:8], "--no-ingest", "--phi"))
+        out = self.cli("timeline", SID[:8], "--no-ingest")
+        self.assertIn("withheld: possible PHI", out)
+        self.assertNotIn("03/14/1988", out)
+
+    def test_migration_flags_existing_index(self):
+        self.conn.execute("UPDATE events SET phi=NULL")
+        self.conn.execute("PRAGMA user_version=1")
+        self.conn.commit()
+        self.conn.close()
+        self.conn = dbm.connect()
+        self.assertEqual(self.flags()["p4"], "dob,ssn")
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], dbm.SCHEMA_VERSION)
+
+    def test_phi_scan_applies_new_patterns(self):
+        (Path(os.environ["CCTRAIL_HOME"]) / "phi.json").write_text(
+            json.dumps({"patterns": {"plan": "zebracorn sync drops"}}))
+        out = self.cli("phi-scan")
+        self.assertIn("plan\t1", out)
+        self.assertEqual(self.flags()["p5"], "plan")
+
+
 class WorkspaceTests(unittest.TestCase):
     def test_mapping(self):
         ov = {"/Users/x/acme": "acme-co"}

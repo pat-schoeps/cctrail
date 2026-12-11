@@ -20,7 +20,7 @@ Run these steps in order and check each result.
 ```sh
 git clone https://github.com/pat-schoeps/cctrail.git ~/workspace/cctrail   # any location works
 cd ~/workspace/cctrail
-python3 -m unittest discover -s tests        # expect: Ran 13 tests ... OK
+python3 -m unittest discover -s tests        # expect: Ran 21 tests ... OK
 ./scripts/install.sh
 ```
 
@@ -68,6 +68,8 @@ cctrail timeline 5a8f7fd4                        # map of one session: prompts, 
 cctrail read 48213 -B 4 -A 20                    # verbatim turns around event #48213
 cctrail read -s 5a8f7fd4 -A 40                   # last 40 events of a session
 cctrail sql "select role, count(*) from events group by 1"
+cctrail read 48213 --phi                         # show an event withheld as possible PHI (you, not /recall)
+cctrail phi-scan                                 # re-flag every event after editing ~/.cctrail/phi.json
 cctrail schema                                   # tables, roles and kinds
 ```
 
@@ -127,7 +129,8 @@ bin/cctrail              launcher (runs src/ with no install step; honors $CCTRA
 src/cctrail/parse.py     JSONL entry -> normalized events (the only format-specific code)
 src/cctrail/ingest.py    incremental ingest, purge-on-truncate, session refresh, lock
 src/cctrail/db.py        schema, paths, workspace mapping
-src/cctrail/cli.py       commands: ingest, search, read, sessions, timeline, sql, schema, stats
+src/cctrail/phi.py       possible-PHI screen (patterns, ~/.cctrail/phi.json, rescan)
+src/cctrail/cli.py       commands: ingest, search, read, sessions, timeline, sql, phi-scan, schema, stats
 skill/recall/SKILL.md    the /recall skill
 scripts/install.sh       installer (symlinks, retention setting, backfill, launchd)
 tests/test_cctrail.py    unittest suite (no dependencies)
@@ -160,6 +163,26 @@ Everything except the launchd step works unchanged. Instead of the plist, add a 
 ```
 */2 * * * * $HOME/.local/bin/cctrail ingest --quiet >> $HOME/.cctrail/ingest.log 2>&1
 ```
+
+## Possible PHI
+
+Sessions on healthcare work can pick up protected health information: a query result pasted into a prompt, a `psql` call's output, an API response with a member record. cctrail flags those events at ingest so `/recall` skips them.
+
+- **What's flagged:** each event's text is screened by `src/cctrail/phi.py`. Reasons are stored in `events.phi` (NULL when nothing was found):
+  - `ssn`: a US Social Security number.
+  - `dob`: a date next to a date-of-birth label (`DOB: 03/14/1988`, `"date_of_birth": "1990-02-01"`).
+  - `record_id`: a member, patient, subscriber, policy, MRN, Medicare or Medicaid number (the label plus an id with at least 4 digits).
+  - `record`: two person fields (name, DOB, phone, email, address, member id…), or one person field and one care field (diagnosis, medication, dose, weight, labs…), with real values. JSON, `key: value`, Ruby/Python reprs and query output tables all count. Field names in code, types and schemas (`first_name: string`, `dob DATE`, `first_name: member.first_name`) don't, and neither do obvious test values (`"Test"`, `example.com`).
+- **What happens to flagged events:** they stay in the index. `search`, `read` and `timeline` print `[withheld: possible PHI (…)]` in place of their text, and `search` reports how many matches it held back. Session titles that were flagged are left out of `sessions`. Pass `--phi` to see them yourself. The `/recall` skill tells Claude never to pass `--phi`, to add `phi IS NULL` to its SQL, and to point you at a withheld event's id instead of reading it.
+- **Your own rules:** add patterns for your own identifiers, or ignore known false positives, in `~/.cctrail/phi.json`, then run `cctrail phi-scan` to re-flag everything already indexed:
+
+  ```json
+  { "patterns": { "acme_member": "\\bAM-\\d{6}\\b" }, "ignore": ["\\bsandbox-member\\b"] }
+  ```
+
+- **Limits:** this is a screen for structured identifiers, not de-identification. It misses clinical details written as prose with no identifier next to them ("the patient in Ohio on 2.4 mg had nausea"), names on their own, and identifier formats it doesn't know. Tool output is stored truncated to 600 characters, so only what was stored is screened. The flag hides text from `/recall`; it doesn't remove it from the database (see Privacy below).
+
+Existing indexes are upgraded in place on the next run (schema `user_version` 2) and every stored event is screened once. Event IDs stay the same.
 
 ## Privacy
 
