@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import db as dbm
-from .ingest import locked_ingest
+from .ingest import locked_ingest, locked_rescan
 
 # bm25 scores are negative (lower is better); multiplying by >1 promotes a role.
 ROLE_WEIGHT = {"user": 1.6, "meta": 1.4, "assistant": 1.2, "summary": 1.0, "tool": 1.0,
@@ -148,7 +148,7 @@ def cmd_search(a) -> int:
     q = " ".join(a.query)
     where, params = event_filters(a)
     sql = (
-        "SELECT e.id, e.ts, e.workspace, e.cwd, e.session_id, e.role, e.kind, e.tool, e.sidechain, "
+        "SELECT e.id, e.ts, e.workspace, e.cwd, e.session_id, e.role, e.kind, e.tool, e.sidechain, e.phi, "
         "snippet(events_fts, -1, '«', '»', ' … ', 24) AS snip, bm25(events_fts, 1.0, 0.6) AS score "
         "FROM events_fts JOIN events e ON e.id = events_fts.rowid WHERE events_fts MATCH ? "
         + "".join(" AND " + w for w in where)
@@ -161,6 +161,13 @@ def cmd_search(a) -> int:
         q = fts_quote(q)
         print(f"(not valid FTS5 syntax; searched for {q})", file=sys.stderr)
         rows = conn.execute(sql, [q, *params, pool]).fetchall()
+    hidden = 0
+    if not a.phi:
+        hidden = sum(1 for r in rows if r["phi"])
+        rows = [r for r in rows if not r["phi"]]
+    if hidden:
+        print(f"({hidden} matches withheld as possible PHI. The user can see them with --phi.)\n",
+              file=sys.stderr)
     if not rows:
         print("no matches. Try other words (file names, error text, synonyms), OR between terms, "
               "prefix* matching, or widen --since/-w.")
@@ -197,10 +204,18 @@ def cmd_search(a) -> int:
     return 0
 
 
-def _print_event(r, chars: int) -> None:
+def withheld(r, show_phi: bool) -> bool:
+    return bool(r["phi"]) and not show_phi
+
+
+def withheld_note(r) -> str:
+    return f"[withheld: possible PHI ({r['phi'].replace(',', ', ')}). The user can view it with --phi.]"
+
+
+def _print_event(r, chars: int, show_phi: bool = False) -> None:
     side = " (subagent)" if r["sidechain"] else ""
     print(f"[#{r['id']} {local(r['ts'])} {label(r)}{side}]")
-    body = clip(r["text"], chars)
+    body = withheld_note(r) if withheld(r, show_phi) else clip(r["text"], chars)
     print("    " + body.replace("\n", "\n    ") + "\n")
 
 
@@ -234,11 +249,11 @@ def cmd_read(a) -> int:
                              [ev["source"], ev["id"], *roles, a.after]).fetchall()
         _print_session_header(conn, ev["session_id"], ev["id"])
         for r in reversed(before):
-            _print_event(r, a.chars)
+            _print_event(r, a.chars, a.phi)
         print(">>> hit")
-        _print_event(ev, 0 if a.chars == 0 else max(a.chars, 3000))
+        _print_event(ev, 0 if a.chars == 0 else max(a.chars, 3000), a.phi)
         for r in after:
-            _print_event(r, a.chars)
+            _print_event(r, a.chars, a.phi)
         return 0
     if not a.session:
         raise SystemExit("give an event id, or --session SID")
@@ -256,7 +271,7 @@ def cmd_read(a) -> int:
         rows = list(reversed(rows))
     _print_session_header(conn, sid, rows[0]["id"] if rows else None)
     for r in rows:
-        _print_event(r, a.chars)
+        _print_event(r, a.chars, a.phi)
     return 0
 
 
@@ -305,7 +320,9 @@ def cmd_timeline(a) -> int:
             day = d
         t = local(r["ts"])[11:]
         k = r["kind"]
-        if k == "title":
+        if withheld(r, a.phi):
+            print(f"   {t}  #{r['id']}  {withheld_note(r)}")
+        elif k == "title":
             print(f"   {t}  ── topic: {r['text']}")
         elif k == "name":
             print(f"   {t}  ── named: {r['text']}")
@@ -342,6 +359,20 @@ def cmd_sql(a) -> int:
     return 0
 
 
+def cmd_phi_scan(a) -> int:
+    counts = locked_rescan()
+    print(f"scanned {counts['events']} events: {counts['flagged']} flagged as possible PHI, "
+          f"{counts['changed']} changed")
+    conn = dbm.connect(readonly=True)
+    reasons: dict = {}
+    for (p,) in conn.execute("SELECT phi FROM events WHERE phi IS NOT NULL"):
+        for r in p.split(","):
+            reasons[r] = reasons.get(r, 0) + 1
+    for r, n in sorted(reasons.items(), key=lambda x: -x[1]):
+        print(f"  {r}\t{n}")
+    return 0
+
+
 def cmd_schema(a) -> int:
     conn = dbm.connect(readonly=True)
     for (sql,) in conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name IN "
@@ -352,7 +383,9 @@ def cmd_schema(a) -> int:
     print("-- roles: user (human typed) | assistant (Claude reply) | tool (tool call: Edit/Write/Bash...)")
     print("--        result (truncated tool output, not FTS-indexed) | summary (compaction summary)")
     print("--        delegated (Claude's prompt to a subagent) | subagent (subagent reply) | meta")
-    print("-- kinds: prompt, command (/slash), shell (!cmd), text, call, result, error, title, name, pr, compact\n")
+    print("-- kinds: prompt, command (/slash), shell (!cmd), text, call, result, error, title, name, pr, compact")
+    print("-- phi: NULL, or comma list of reasons the event may contain PHI (ssn, dob, record_id, record, ...).")
+    print("--      Add `AND phi IS NULL` to every query that returns text.\n")
     print("role\tkind\tcount")
     for r in conn.execute("SELECT role, kind, count(*) FROM events GROUP BY 1,2 ORDER BY 3 DESC"):
         print(f"{r[0]}\t{r[1]}\t{r[2]}")
@@ -363,9 +396,11 @@ def cmd_stats(a) -> int:
     conn = dbm.connect(readonly=True)
     n_ev = conn.execute("SELECT count(*) FROM events").fetchone()[0]
     n_fts = conn.execute("SELECT count(*) FROM events WHERE indexed=1").fetchone()[0]
+    n_phi = conn.execute("SELECT count(*) FROM events WHERE phi IS NOT NULL").fetchone()[0]
     last = conn.execute("SELECT max(ingested_at) FROM files").fetchone()[0]
     size = os.path.getsize(dbm.db_path()) / 1e6
-    print(f"db {dbm.db_path()}  {size:.0f} MB  ·  {n_ev} events ({n_fts} searchable)  ·  last ingest {last}")
+    print(f"db {dbm.db_path()}  {size:.0f} MB  ·  {n_ev} events ({n_fts} searchable, {n_phi} flagged as possible PHI)"
+          f"  ·  last ingest {last}")
     print("\nworkspace\tsessions\tprompts\tfirst\tlast")
     for r in conn.execute("SELECT workspace, count(*), sum(n_prompts), min(first_ts), max(last_ts) "
                           "FROM sessions GROUP BY 1 ORDER BY 5 DESC"):
@@ -399,6 +434,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--main-only", action="store_true", help="exclude subagent threads")
     sp.add_argument("-b", "--by-session", action="store_true", help="group hits by session")
     sp.add_argument("-n", "--limit", type=int, default=15)
+    sp.add_argument("--phi", action="store_true", help="show text flagged as possible PHI (for the user only; /recall never passes it)")
     sp.set_defaults(fn=cmd_search)
 
     sp = sub.add_parser("read", help="verbatim events around a hit, or the tail of a session")
@@ -409,6 +445,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("-A", "--after", type=int, default=12)
     sp.add_argument("--chars", type=int, default=1200, help="truncate each event (0 = full)")
     sp.add_argument("--results", action="store_true", help="include truncated tool output")
+    sp.add_argument("--phi", action="store_true", help="show text flagged as possible PHI (for the user only; /recall never passes it)")
     sp.add_argument("--no-ingest", action="store_true")
     sp.set_defaults(fn=cmd_read)
 
@@ -424,6 +461,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--until")
     sp.add_argument("-n", "--limit", type=int, default=150, help="most recent N entries")
     sp.add_argument("--width", type=int, default=150)
+    sp.add_argument("--phi", action="store_true", help="show text flagged as possible PHI (for the user only; /recall never passes it)")
     sp.add_argument("--no-ingest", action="store_true")
     sp.set_defaults(fn=cmd_timeline)
 
@@ -433,6 +471,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--width", type=int, default=300, help="truncate cells (0 = no limit)")
     sp.add_argument("--no-ingest", action="store_true")
     sp.set_defaults(fn=cmd_sql)
+
+    sp = sub.add_parser("phi-scan", help="re-flag possible PHI in every event (after editing ~/.cctrail/phi.json)")
+    sp.set_defaults(fn=cmd_phi_scan)
 
     sp = sub.add_parser("schema", help="tables, roles, and kinds")
     sp.set_defaults(fn=cmd_schema)

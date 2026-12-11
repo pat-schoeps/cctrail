@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS events(
   workspace TEXT,
   sidechain INTEGER NOT NULL DEFAULT 0,
   indexed INTEGER NOT NULL DEFAULT 0,
-  uuid TEXT UNIQUE
+  uuid TEXT UNIQUE,
+  phi TEXT
 );
 CREATE INDEX IF NOT EXISTS ev_session ON events(session_id, id);
 CREATE INDEX IF NOT EXISTS ev_source ON events(source, id);
@@ -88,7 +89,7 @@ def connect(path: Path | None = None, readonly: bool = False) -> sqlite3.Connect
     return conn
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def migrate(conn: sqlite3.Connection) -> None:
@@ -99,6 +100,12 @@ def migrate(conn: sqlite3.Connection) -> None:
         if "in_recall" not in cols:
             conn.execute("ALTER TABLE files ADD COLUMN in_recall INTEGER NOT NULL DEFAULT 0")
         backfill_recall(conn)
+    if version < 2:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(events)")}
+        if "phi" not in cols:
+            conn.execute("ALTER TABLE events ADD COLUMN phi TEXT")
+        from .phi import rescan
+        rescan(conn)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     conn.commit()
 

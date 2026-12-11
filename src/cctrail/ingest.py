@@ -15,10 +15,11 @@ from pathlib import Path
 
 from . import db as dbm
 from .parse import parse_entry, recall_echo
+from .phi import Detector
 
 INSERT = """INSERT OR IGNORE INTO events
-(session_id, source, ts, role, kind, tool, paths, text, cwd, git_branch, workspace, sidechain, indexed, uuid)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+(session_id, source, ts, role, kind, tool, paths, text, cwd, git_branch, workspace, sidechain, indexed, uuid, phi)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
 
 REFRESH_SESSION = """
 INSERT INTO sessions(session_id, workspace, cwd, transcript, first_ts, last_ts, title, agent_name,
@@ -31,8 +32,8 @@ SELECT :sid,
   (SELECT source FROM events WHERE session_id=:sid AND sidechain=0 ORDER BY id LIMIT 1),
   (SELECT min(ts) FROM events WHERE session_id=:sid),
   (SELECT max(ts) FROM events WHERE session_id=:sid),
-  (SELECT text FROM events WHERE session_id=:sid AND kind='title' ORDER BY id DESC LIMIT 1),
-  (SELECT text FROM events WHERE session_id=:sid AND kind='name' ORDER BY id DESC LIMIT 1),
+  (SELECT text FROM events WHERE session_id=:sid AND kind='title' AND phi IS NULL ORDER BY id DESC LIMIT 1),
+  (SELECT text FROM events WHERE session_id=:sid AND kind='name' AND phi IS NULL ORDER BY id DESC LIMIT 1),
   (SELECT count(*) FROM events WHERE session_id=:sid AND kind='title'),
   (SELECT count(*) FROM events WHERE session_id=:sid AND role='user'),
   (SELECT count(*) FROM events WHERE session_id=:sid)
@@ -65,7 +66,9 @@ def _latest_meta(conn, sid: str, kind: str):
     return row[0] if row else None
 
 
-def ingest_file(conn, path: str, overrides: dict, touched: set, stats: dict) -> None:
+def ingest_file(conn, path: str, overrides: dict, touched: set, stats: dict,
+                detector: Detector | None = None) -> None:
+    detector = detector or Detector({})
     try:
         size = os.stat(path).st_size
     except FileNotFoundError:
@@ -121,6 +124,7 @@ def ingest_file(conn, path: str, overrides: dict, touched: set, stats: dict) -> 
                     sid, path, ev["ts"], ev["role"], ev["kind"], ev["tool"], ev["paths"], ev["text"],
                     ev["cwd"], ev["git_branch"], dbm.workspace_for(ev["cwd"], overrides),
                     int(ev["sidechain"]), int(ev["indexed"]), ev["uuid"],
+                    detector.flag(ev["text"], ev["paths"]),
                 ))
                 if cur.rowcount:
                     added += 1
@@ -147,8 +151,9 @@ def ingest(conn, root: Path | None = None, overrides: dict | None = None) -> dic
     overrides = dbm.load_overrides() if overrides is None else overrides
     stats = {"files": 0, "events": 0, "reset": 0}
     touched: set = set()
+    detector = Detector()
     for path in discover(root):
-        ingest_file(conn, path, overrides, touched, stats)
+        ingest_file(conn, path, overrides, touched, stats, detector)
     for sid in touched:
         conn.execute(REFRESH_SESSION, {"sid": sid})
     conn.commit()
@@ -156,17 +161,36 @@ def ingest(conn, root: Path | None = None, overrides: dict | None = None) -> dic
     return stats
 
 
-def locked_ingest(root: Path | None = None):
-    """Run ingest unless another run holds the lock. Returns stats or None if busy."""
+def _locked(fn, wait: bool = False):
+    """Run fn(conn) while holding the ingest lock. Returns its result, or None if busy."""
     h = dbm.home()
     h.mkdir(mode=0o700, parents=True, exist_ok=True)
     with open(h / "ingest.lock", "w") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return None
         conn = dbm.connect()
         try:
-            return ingest(conn, root)
+            return fn(conn)
         finally:
             conn.close()
+
+
+def locked_ingest(root: Path | None = None):
+    """Run ingest unless another run holds the lock. Returns stats or None if busy."""
+    return _locked(lambda conn: ingest(conn, root))
+
+
+def locked_rescan():
+    """Re-flag PHI on every stored event with the current rules (waits for a running ingest)."""
+    from .phi import rescan
+
+    def run(conn):
+        counts = rescan(conn)
+        for (sid,) in conn.execute("SELECT session_id FROM sessions").fetchall():
+            conn.execute(REFRESH_SESSION, {"sid": sid})
+        conn.commit()
+        return counts
+
+    return _locked(run, wait=True)
